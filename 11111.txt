@@ -1,0 +1,949 @@
+# ============================================================
+# INVITER MAX — только блок инвайтинга
+# PyQt6 GUI | QR-авторизация (встроенный QR в окне) | MAX Messenger
+# ============================================================
+
+import sys
+import asyncio
+import random
+import re
+import os
+import time
+import webbrowser
+import io
+
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLabel, QPushButton, QLineEdit, QTextEdit, QFrame, QFileDialog,
+    QProgressBar, QDialog,
+)
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QByteArray
+from PyQt6.QtGui import QPixmap, QImage
+
+# ─────────────────────────────────────────────────────────
+#  КОНСТАНТЫ
+# ─────────────────────────────────────────────────────────
+INVITE_DELAY = (5.0, 10.0)
+MAX_RETRIES  = 3
+
+
+# ─────────────────────────────────────────────────────────
+#  ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ─────────────────────────────────────────────────────────
+def extract_ids_from_file(filepath):
+    ids = []
+    clean = filepath.strip().strip('"\'')
+    if not os.path.exists(clean):
+        return ids, f"❌ Файл {clean} не найден!"
+    with open(clean, 'r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('-') or line.lower().startswith('id'):
+                continue
+            found = False
+            for sep in ['|', ',', ';']:
+                if sep in line:
+                    found = True
+                    part = line.split(sep)[0].strip().strip('"\'')
+                    if part.isdigit():
+                        ids.append(int(part))
+                    break
+            if not found and line.isdigit():
+                ids.append(int(line))
+    return ids, None
+
+
+async def get_chat_id_by_link(client, link):
+    import re as _re
+    m = _re.search(r'web\.max\.ru/(-?\d+)', link)
+    if m:
+        return int(m.group(1))
+    chat = await client.resolve_group_by_link(link)
+    if not chat:
+        chat = await client.join_group(link)
+    return getattr(chat, 'id', chat)
+
+
+async def wait_reconnect(client, timeout=30.0):
+    elapsed = 0.0
+    while elapsed < timeout:
+        if getattr(client, 'is_connected', False):
+            return True
+        await asyncio.sleep(0.5)
+        elapsed += 0.5
+    return False
+
+
+# ─────────────────────────────────────────────────────────
+#  QR-ДИАЛОГ — показывает QR-код прямо в окне
+# ─────────────────────────────────────────────────────────
+class QRDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("QR-авторизация — Inviter Max")
+        self.setFixedSize(380, 440)
+        self.setStyleSheet("""
+            QDialog { background-color: #0a0c10; }
+            QLabel  { color: #c8d6e5; font-family: 'Consolas', monospace; }
+        """)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 24, 24, 24)
+        lay.setSpacing(12)
+
+        title = QLabel("[ QR-АВТОРИЗАЦИЯ ]")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet("color: #4fc3f7; font-size: 13px; font-weight: bold; letter-spacing: 3px;")
+        lay.addWidget(title)
+
+        self.qr_label = QLabel()
+        self.qr_label.setFixedSize(300, 300)
+        self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_label.setStyleSheet("""
+            background: #ffffff;
+            border: 3px solid #2979ff;
+            border-radius: 6px;
+        """)
+        self.qr_label.setText("⏳ Генерация QR...")
+        lay.addWidget(self.qr_label, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        hint = QLabel("Откройте MAX → Настройки → Устройства\n→ Добавить устройство → Сканируйте QR")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setStyleSheet("color: #7faacc; font-size: 10px; letter-spacing: 1px;")
+        lay.addWidget(hint)
+
+        self.status_lbl = QLabel("Ожидаем QR от сервера...")
+        self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_lbl.setStyleSheet("color: #f39c12; font-size: 10px; letter-spacing: 2px;")
+        lay.addWidget(self.status_lbl)
+
+    def set_qr_image(self, img_bytes: bytes):
+        """Принимает PNG/JPEG байты и рисует QR."""
+        try:
+            qimg = QImage.fromData(QByteArray(img_bytes))
+            if qimg.isNull():
+                self.status_lbl.setText("❌ Не удалось декодировать QR-изображение")
+                return
+            pix = QPixmap.fromImage(qimg).scaled(
+                290, 290,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.qr_label.setPixmap(pix)
+            self.status_lbl.setText("● Сканируйте QR в приложении MAX")
+            self.status_lbl.setStyleSheet("color: #27ae60; font-size: 10px; letter-spacing: 2px;")
+        except Exception as e:
+            self.status_lbl.setText(f"❌ Ошибка отображения: {e}")
+
+    def set_qr_text(self, qr_data: str):
+        """
+        Генерирует QR PNG из текстовых данных с помощью qrcode.
+        Если qrcode не установлен — показывает текст.
+        """
+        try:
+            import qrcode
+            qr = qrcode.QRCode(
+                version=None,
+                error_correction=qrcode.constants.ERROR_CORRECT_L,
+                box_size=8,
+                border=2,
+            )
+            qr.add_data(qr_data)
+            qr.make(fit=True)
+            img = qr.make_image(fill_color="black", back_color="white")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            self.set_qr_image(buf.getvalue())
+        except ImportError:
+            # qrcode не установлен — показываем ссылку текстом
+            self.qr_label.setStyleSheet("""
+                background: #0a0c10;
+                border: 3px solid #2979ff;
+                border-radius: 6px;
+                color: #4fc3f7;
+                font-size: 9px;
+                padding: 8px;
+            """)
+            self.qr_label.setWordWrap(True)
+            self.qr_label.setText(f"QR данные:\n\n{qr_data[:200]}\n\n(установите: pip install qrcode[pil])")
+            self.status_lbl.setText("⚠ qrcode не установлен — скан невозможен")
+        except Exception as e:
+            self.status_lbl.setText(f"❌ Ошибка генерации QR: {e}")
+
+    def mark_authorized(self, me_id: str):
+        self.qr_label.setStyleSheet("""
+            background: #0d2a0d;
+            border: 3px solid #27ae60;
+            border-radius: 6px;
+            color: #27ae60;
+            font-size: 18px;
+            font-weight: bold;
+        """)
+        self.qr_label.setText(f"✅\n\nАВТОРИЗОВАН\n\nID: {me_id}")
+        self.status_lbl.setText("● Авторизация успешна — окно закроется автоматически")
+        self.status_lbl.setStyleSheet("color: #27ae60; font-size: 10px; letter-spacing: 2px;")
+
+
+# ─────────────────────────────────────────────────────────
+#  WORKER
+# ─────────────────────────────────────────────────────────
+class InviteWorker(QThread):
+    log_signal      = pyqtSignal(str)
+    progress_signal = pyqtSignal(int, int)
+    done_signal     = pyqtSignal(dict)
+    auth_done       = pyqtSignal(str)          # me_id
+    qr_image_signal = pyqtSignal(bytes)        # PNG-байты QR
+    qr_text_signal  = pyqtSignal(str)          # текстовые QR-данные (ссылка/токен)
+
+    def __init__(self, phone, session_dir, chat_link, filepath, limit):
+        super().__init__()
+        self.phone       = phone
+        self.session_dir = session_dir
+        self.chat_link   = chat_link
+        self.filepath    = filepath
+        self.limit       = limit
+        self._stop       = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(self._run_async())
+        loop.close()
+
+    async def _run_async(self):
+        from pymax import MaxClient
+        os.makedirs(self.session_dir, exist_ok=True)
+
+        self.log_signal.emit("⏳ [QR] Инициализация QR-сессии...")
+        self.log_signal.emit("📱 QR-окно откроется автоматически")
+
+        # ── Хук на QR: перехватываем событие qr_code ──
+        client = MaxClient(
+            phone=self.phone,
+            work_dir=self.session_dir,
+            reconnect=True,
+            send_fake_telemetry=True,
+        )
+
+        # Пытаемся подписаться на QR-событие (разные версии pymax)
+        qr_received = asyncio.Event()
+
+        def _on_qr(qr_data):
+            """Вызывается библиотекой при получении QR."""
+            try:
+                if isinstance(qr_data, (bytes, bytearray)):
+                    self.qr_image_signal.emit(bytes(qr_data))
+                else:
+                    # строка — ссылка или base64
+                    s = str(qr_data)
+                    # Если это base64 PNG
+                    if s.startswith("data:image"):
+                        import base64
+                        b64 = s.split(",", 1)[-1]
+                        self.qr_image_signal.emit(base64.b64decode(b64))
+                    else:
+                        self.qr_text_signal.emit(s)
+                qr_received.set()
+            except Exception as ex:
+                self.log_signal.emit(f"⚠ QR callback error: {ex}")
+                self.qr_text_signal.emit(str(qr_data))
+                qr_received.set()
+
+        # Регистрируем хук — перебираем возможные имена метода
+        for hook_name in ('on_qr_code', 'add_on_qr_handler', 'on_qr', 'set_qr_callback'):
+            if hasattr(client, hook_name):
+                try:
+                    getattr(client, hook_name)(_on_qr)
+                    self.log_signal.emit(f"✅ QR-хук зарегистрирован: {hook_name}")
+                    break
+                except Exception:
+                    pass
+        else:
+            # Если хука нет — мониторим файл qr.png в папке сессии
+            self.log_signal.emit("⚠ QR-хук не найден, мониторим файл qr.png")
+            asyncio.create_task(self._watch_qr_file(self.session_dir, qr_received))
+
+        # Запускаем клиент в фоне
+        bg_task = asyncio.create_task(client.start())
+        self.log_signal.emit("⏳ Ожидаем QR от сервера (до 60 сек)...")
+
+        # Ждём QR или таймаут
+        try:
+            await asyncio.wait_for(qr_received.wait(), timeout=60)
+        except asyncio.TimeoutError:
+            self.log_signal.emit("⚠ QR не получен за 60 сек — проверьте соединение")
+
+        # Ждём авторизации
+        self.log_signal.emit("⏳ Ожидаем авторизацию (до 120 сек)...")
+        elapsed = 0.0
+        while elapsed < 120:
+            if getattr(client, 'me', None) is not None:
+                break
+            await asyncio.sleep(0.5)
+            elapsed += 0.5
+
+        if getattr(client, 'me', None) is None:
+            self.log_signal.emit("❌ Таймаут авторизации. Удалите папку сессии и попробуйте снова.")
+            bg_task.cancel()
+            return
+
+        me_id = getattr(client.me, 'id', '????')
+        self.log_signal.emit(f"✅ Авторизован! ID аккаунта: {me_id}")
+        self.auth_done.emit(str(me_id))
+
+        # ── Загружаем IDs ──
+        user_ids, err = extract_ids_from_file(self.filepath)
+        if err:
+            self.log_signal.emit(err)
+            return
+        self.log_signal.emit(f"📄 Найдено ID в файле: {len(user_ids)}")
+
+        if self.limit and self.limit > 0:
+            user_ids = user_ids[:self.limit]
+            self.log_signal.emit(f"🎯 Лимит: {len(user_ids)} чел.")
+
+        # ── Резолвим чат ──
+        try:
+            chat_id = await get_chat_id_by_link(client, self.chat_link)
+            self.log_signal.emit(f"✅ Целевой чат ID: {chat_id}")
+        except Exception as e:
+            self.log_signal.emit(f"❌ Не удалось получить ID чата: {e}")
+            return
+
+        self.log_signal.emit("🚀 Начинаем инвайтинг...\n")
+
+        success_count = fail_privacy = fail_timeout = fail_other = 0
+        total = len(user_ids)
+
+        for idx, uid in enumerate(user_ids, 1):
+            if self._stop:
+                self.log_signal.emit("⛔ Остановлено пользователем.")
+                break
+
+            pad = len(str(total))
+            prefix = f"[{idx:>{pad}}/{total}] ID {uid}"
+
+            if not getattr(client, 'is_connected', True):
+                self.log_signal.emit(f"{prefix} | 🔄 Нет соединения, ждём reconnect...")
+                ok = await wait_reconnect(client, timeout=40)
+                if not ok:
+                    self.log_signal.emit(f"{prefix} | ❌ Reconnect не удался — пропускаем")
+                    fail_other += 1
+                    continue
+
+            try:
+                if uid >= 100_000_000:
+                    try:
+                        await client.get_user(uid)
+                        await asyncio.sleep(0.5)
+                    except Exception:
+                        pass
+
+                await client.invite_users_to_group(chat_id, [uid])
+                self.log_signal.emit(f"{prefix} | ✅ Добавлен")
+                success_count += 1
+
+            except Exception as e:
+                es = str(e)
+                el = es.lower()
+                if 'privacy' in el or 'participants' in el:
+                    self.log_signal.emit(f"{prefix} | 🔒 Закрытый профиль")
+                    fail_privacy += 1
+                elif 'send and wait failed' in el or 'timeout' in el:
+                    self.log_signal.emit(f"{prefix} | ⏱️ Таймаут (нет ответа)")
+                    fail_timeout += 1
+                    await asyncio.sleep(2)
+                elif 'not connected' in el or 'websocket' in el or 'socket' in el:
+                    self.log_signal.emit(f"{prefix} | 🔄 Обрыв, ждём reconnect...")
+                    ok = await wait_reconnect(client, timeout=40)
+                    if ok:
+                        try:
+                            await client.invite_users_to_group(chat_id, [uid])
+                            self.log_signal.emit(f"{prefix} | ✅ Добавлен (после reconnect)")
+                            success_count += 1
+                        except Exception as e2:
+                            e2l = str(e2).lower()
+                            if 'privacy' in e2l or 'participants' in e2l:
+                                self.log_signal.emit(f"{prefix} | 🔒 Закрытый профиль")
+                                fail_privacy += 1
+                            else:
+                                self.log_signal.emit(f"{prefix} | ❌ {e2}")
+                                fail_other += 1
+                    else:
+                        self.log_signal.emit(f"{prefix} | ❌ Reconnect не удался")
+                        fail_other += 1
+                else:
+                    self.log_signal.emit(f"{prefix} | ❌ {es}")
+                    fail_other += 1
+
+            self.progress_signal.emit(idx, total)
+            if idx < total and not self._stop:
+                await asyncio.sleep(random.uniform(*INVITE_DELAY))
+
+        done_total = success_count + fail_privacy + fail_timeout + fail_other
+        pct = round(success_count / done_total * 100) if done_total else 0
+        self.done_signal.emit({
+            "success": success_count,
+            "privacy": fail_privacy,
+            "timeout": fail_timeout,
+            "other":   fail_other,
+            "total":   done_total,
+            "pct":     pct,
+        })
+
+        try:
+            await client.close()
+        except Exception:
+            pass
+        if not bg_task.done():
+            bg_task.cancel()
+            try:
+                await bg_task
+            except Exception:
+                pass
+
+    async def _watch_qr_file(self, session_dir: str, event: asyncio.Event):
+        """Фоллбэк: следим за файлом qr.png в папке сессии."""
+        import glob
+        qr_path = os.path.join(session_dir, "qr.png")
+        for _ in range(120):   # до 60 сек
+            if event.is_set():
+                return
+            # ищем qr.png или любой PNG/JPG с «qr» в имени
+            candidates = glob.glob(os.path.join(session_dir, "*qr*")) + [qr_path]
+            for path in candidates:
+                if os.path.exists(path) and os.path.getsize(path) > 100:
+                    try:
+                        with open(path, 'rb') as f:
+                            data = f.read()
+                        self.qr_image_signal.emit(data)
+                        event.set()
+                        return
+                    except Exception:
+                        pass
+            await asyncio.sleep(0.5)
+
+
+# ─────────────────────────────────────────────────────────
+#  СТИЛЬ
+# ─────────────────────────────────────────────────────────
+STYLE = """
+QMainWindow, QWidget#root {
+    background-color: #0a0c10;
+}
+QWidget {
+    background-color: transparent;
+    color: #c8d6e5;
+    font-family: 'Consolas', 'Courier New', monospace;
+}
+QFrame#panel {
+    background-color: #0d1117;
+    border: 1px solid #1e3a5f;
+    border-radius: 8px;
+}
+QFrame#header_frame {
+    background-color: #0d1117;
+    border-bottom: 1px solid #1e3a5f;
+}
+QLabel#title {
+    color: #4fc3f7;
+    font-size: 22px;
+    font-weight: bold;
+    letter-spacing: 4px;
+}
+QLabel#subtitle {
+    color: #2979ff;
+    font-size: 10px;
+    letter-spacing: 3px;
+}
+QLabel#section_label {
+    color: #4fc3f7;
+    font-size: 11px;
+    letter-spacing: 2px;
+    font-weight: bold;
+}
+QLabel#field_label {
+    color: #7faacc;
+    font-size: 10px;
+    letter-spacing: 1px;
+}
+QLineEdit {
+    background-color: #111827;
+    border: 1px solid #1e3a5f;
+    border-radius: 4px;
+    padding: 6px 10px;
+    color: #c8d6e5;
+    font-size: 12px;
+    selection-background-color: #1e3a5f;
+}
+QLineEdit:focus {
+    border: 1px solid #2979ff;
+    background-color: #0d1b2a;
+}
+QPushButton#primary_btn {
+    background-color: #0d2137;
+    border: 1px solid #2979ff;
+    border-radius: 4px;
+    color: #4fc3f7;
+    font-size: 12px;
+    font-weight: bold;
+    letter-spacing: 2px;
+    padding: 8px 20px;
+    min-height: 36px;
+}
+QPushButton#primary_btn:hover {
+    background-color: #112848;
+    border-color: #4fc3f7;
+    color: #81d4fa;
+}
+QPushButton#primary_btn:pressed { background-color: #0a1a2b; }
+QPushButton#primary_btn:disabled {
+    background-color: #0a1117;
+    border-color: #1a2a3a;
+    color: #2a4a6a;
+}
+QPushButton#danger_btn {
+    background-color: #1a0a0a;
+    border: 1px solid #c0392b;
+    border-radius: 4px;
+    color: #e74c3c;
+    font-size: 11px;
+    font-weight: bold;
+    letter-spacing: 2px;
+    padding: 8px 20px;
+    min-height: 36px;
+}
+QPushButton#danger_btn:hover { background-color: #2a1010; border-color: #e74c3c; }
+QPushButton#danger_btn:disabled {
+    background-color: #0a0a0a;
+    border-color: #3a1a1a;
+    color: #5a2a2a;
+}
+QPushButton#browse_btn {
+    background-color: #0d1117;
+    border: 1px solid #1e3a5f;
+    border-radius: 4px;
+    color: #7faacc;
+    font-size: 11px;
+    letter-spacing: 1px;
+    padding: 6px 12px;
+    min-height: 28px;
+}
+QPushButton#browse_btn:hover {
+    background-color: #111827;
+    border-color: #2979ff;
+    color: #4fc3f7;
+}
+QPushButton#link_btn {
+    background-color: transparent;
+    border: none;
+    color: #1a6fa8;
+    font-size: 10px;
+    letter-spacing: 1px;
+    text-decoration: underline;
+    padding: 0;
+}
+QPushButton#link_btn:hover { color: #2979ff; }
+QTextEdit {
+    background-color: #060a0f;
+    border: 1px solid #1a2a3a;
+    border-radius: 4px;
+    color: #7faacc;
+    font-size: 11px;
+    font-family: 'Consolas', 'Courier New', monospace;
+    selection-background-color: #1e3a5f;
+}
+QProgressBar {
+    background-color: #0a0f17;
+    border: 1px solid #1e3a5f;
+    border-radius: 3px;
+    height: 6px;
+    color: transparent;
+}
+QProgressBar::chunk {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 #1a4a8a, stop:1 #2979ff);
+    border-radius: 3px;
+}
+QFrame#divider {
+    border: none;
+    border-top: 1px solid #1a2a3a;
+    max-height: 1px;
+}
+"""
+
+
+# ─────────────────────────────────────────────────────────
+#  ГЛАВНОЕ ОКНО
+# ─────────────────────────────────────────────────────────
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.worker   = None
+        self.qr_dialog = None
+        self._init_ui()
+
+    def _init_ui(self):
+        self.setWindowTitle("INVITER MAX")
+        self.setMinimumSize(760, 680)
+        self.setStyleSheet(STYLE)
+
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        main_layout = QVBoxLayout(root)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        # HEADER
+        header = QFrame()
+        header.setObjectName("header_frame")
+        header.setFixedHeight(70)
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(20, 10, 20, 10)
+        logo = QLabel("⬡")
+        logo.setFixedSize(40, 40)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo.setStyleSheet("color: #2979ff; font-size: 22px;")
+        hl.addWidget(logo)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        t = QLabel("INVITER MAX")
+        t.setObjectName("title")
+        sub = QLabel("MAX MESSENGER  ·  INVITE MODULE  ·  v1.0")
+        sub.setObjectName("subtitle")
+        title_col.addWidget(t)
+        title_col.addWidget(sub)
+        hl.addLayout(title_col)
+        hl.addStretch()
+        kwork_btn = QPushButton("◈  kwork.ru/itspace")
+        kwork_btn.setObjectName("link_btn")
+        kwork_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        kwork_btn.clicked.connect(lambda: webbrowser.open("https://kwork.ru/user/itspace"))
+        hl.addWidget(kwork_btn)
+        main_layout.addWidget(header)
+
+        # BODY
+        body = QWidget()
+        body_layout = QHBoxLayout(body)
+        body_layout.setContentsMargins(16, 16, 16, 16)
+        body_layout.setSpacing(12)
+
+        # ЛЕВАЯ КОЛОНКА
+        left = QFrame()
+        left.setObjectName("panel")
+        left.setFixedWidth(320)
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(16, 16, 16, 16)
+        ll.setSpacing(10)
+
+        ll.addWidget(self._sec("[ АВТОРИЗАЦИЯ ]"))
+        self._add_divider(ll)
+        ll.addWidget(self._lbl("НОМЕР ТЕЛЕФОНА"))
+        self.phone_input = QLineEdit()
+        self.phone_input.setPlaceholderText("+79XXXXXXXXX")
+        ll.addWidget(self.phone_input)
+        ll.addWidget(self._lbl("ПАПКА СЕССИИ (авто: cache_номер)"))
+        self.session_input = QLineEdit()
+        self.session_input.setPlaceholderText("оставьте пустым для авто")
+        ll.addWidget(self.session_input)
+        self.auth_status = QLabel("● ОТКЛЮЧЁН")
+        self.auth_status.setObjectName("status_label")
+        self.auth_status.setStyleSheet("color: #c0392b; font-size: 10px; letter-spacing: 2px;")
+        ll.addWidget(self.auth_status)
+
+        ll.addSpacing(4)
+        self._add_divider(ll)
+
+        ll.addWidget(self._sec("[ ИНВАЙТИНГ ]"))
+        ll.addWidget(self._lbl("ССЫЛКА НА ВАШ ЧАТ"))
+        self.chat_link_input = QLineEdit()
+        self.chat_link_input.setPlaceholderText("https://web.max.ru/...")
+        ll.addWidget(self.chat_link_input)
+        ll.addWidget(self._lbl("ФАЙЛ С ID УЧАСТНИКОВ"))
+        file_row = QHBoxLayout()
+        self.file_input = QLineEdit()
+        self.file_input.setPlaceholderText("members_XXXXX.txt")
+        browse_btn = QPushButton("📂")
+        browse_btn.setObjectName("browse_btn")
+        browse_btn.setFixedWidth(36)
+        browse_btn.clicked.connect(self._browse_file)
+        file_row.addWidget(self.file_input)
+        file_row.addWidget(browse_btn)
+        ll.addLayout(file_row)
+        ll.addWidget(self._lbl("ЛИМИТ (оставьте пустым = все)"))
+        self.limit_input = QLineEdit()
+        self.limit_input.setPlaceholderText("например: 100")
+        ll.addWidget(self.limit_input)
+        ll.addStretch()
+
+        self.start_btn = QPushButton("▶  ЗАПУСТИТЬ ИНВАЙТИНГ")
+        self.start_btn.setObjectName("primary_btn")
+        self.start_btn.clicked.connect(self._start_invite)
+        ll.addWidget(self.start_btn)
+        self.stop_btn = QPushButton("■  ОСТАНОВИТЬ")
+        self.stop_btn.setObjectName("danger_btn")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self._stop_invite)
+        ll.addWidget(self.stop_btn)
+
+        body_layout.addWidget(left)
+
+        # ПРАВАЯ КОЛОНКА
+        right = QWidget()
+        right.setMinimumWidth(380)
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(8)
+
+        # Прогресс
+        prog_frame = QFrame()
+        prog_frame.setObjectName("panel")
+        pfl = QVBoxLayout(prog_frame)
+        pfl.setContentsMargins(12, 10, 12, 10)
+        pfl.setSpacing(4)
+        prog_row = QHBoxLayout()
+        self.prog_label = QLabel("ПРОГРЕСС  0 / 0")
+        self.prog_label.setObjectName("field_label")
+        self.pct_label = QLabel("0%")
+        self.pct_label.setObjectName("field_label")
+        self.pct_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        prog_row.addWidget(self.prog_label)
+        prog_row.addWidget(self.pct_label)
+        pfl.addLayout(prog_row)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedHeight(6)
+        self.progress_bar.setTextVisible(False)
+        pfl.addWidget(self.progress_bar)
+        rl.addWidget(prog_frame)
+
+        # Статистика
+        stat_frame = QFrame()
+        stat_frame.setObjectName("panel")
+        sfl = QHBoxLayout(stat_frame)
+        sfl.setContentsMargins(12, 8, 12, 8)
+        sfl.setSpacing(0)
+        self.stat_labels = {}
+        for key, caption, color in [
+            ("success", "✅ ДОБАВЛЕНО", "#27ae60"),
+            ("privacy",  "🔒 ЗАКРЫТЫЕ",  "#f39c12"),
+            ("timeout",  "⏱ ТАЙМАУТ",   "#8e44ad"),
+            ("other",    "❌ ОШИБКИ",    "#c0392b"),
+        ]:
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            val = QLabel("0")
+            val.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            val.setStyleSheet(f"color: {color}; font-size: 20px; font-weight: bold;")
+            cap = QLabel(caption)
+            cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cap.setStyleSheet("color: #3a6a9a; font-size: 9px; letter-spacing: 1px;")
+            col.addWidget(val)
+            col.addWidget(cap)
+            self.stat_labels[key] = val
+            sfl.addLayout(col)
+        rl.addWidget(stat_frame)
+
+        # Лог
+        log_frame = QFrame()
+        log_frame.setObjectName("panel")
+        lfl = QVBoxLayout(log_frame)
+        lfl.setContentsMargins(0, 0, 0, 0)
+        lfl.setSpacing(0)
+        log_hdr = QHBoxLayout()
+        log_hdr.setContentsMargins(12, 8, 12, 8)
+        log_hdr.addWidget(self._sec("[ СИСТЕМНЫЙ ЛОГ ]"))
+        log_hdr.addStretch()
+        clr = QPushButton("CLR")
+        clr.setObjectName("browse_btn")
+        clr.setFixedWidth(40)
+        clr.clicked.connect(lambda: self.log.clear())
+        log_hdr.addWidget(clr)
+        lfl.addLayout(log_hdr)
+        self._add_divider(lfl)
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMinimumHeight(300)
+        lfl.addWidget(self.log)
+        rl.addWidget(log_frame, stretch=1)
+
+        body_layout.addWidget(right, stretch=1)
+        main_layout.addWidget(body, stretch=1)
+
+        # FOOTER
+        footer = QWidget()
+        footer.setFixedHeight(24)
+        fl = QHBoxLayout(footer)
+        fl.setContentsMargins(20, 0, 20, 0)
+        fl.addWidget(QLabel("INVITER MAX  v1.0  ·  MAX Messenger Invite Tool"))
+        fl.addStretch()
+        fl.addWidget(QLabel("dev: kwork.ru/itspace"))
+        footer.setStyleSheet("QLabel { color: #1e3a5f; font-size: 9px; letter-spacing: 2px; }")
+        main_layout.addWidget(footer)
+
+        self._log_system("Система запущена. Введите данные и нажмите ЗАПУСТИТЬ.")
+        self._log_system("QR появится автоматически в отдельном окне.")
+
+    # ── helpers ──
+    def _lbl(self, t):
+        l = QLabel(t); l.setObjectName("field_label"); return l
+    def _sec(self, t):
+        l = QLabel(t); l.setObjectName("section_label"); return l
+    def _add_divider(self, layout):
+        div = QFrame(); div.setObjectName("divider")
+        div.setFrameShape(QFrame.Shape.HLine); layout.addWidget(div)
+
+    def _log(self, text, color="#7faacc"):
+        ts = time.strftime("%H:%M:%S")
+        self.log.append(
+            f'<span style="color:#1e3a5f;">[{ts}]</span> '
+            f'<span style="color:{color};">{text}</span>'
+        )
+        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+
+    def _log_system(self, t):  self._log(t, "#4a7aaa")
+    def _log_success(self, t): self._log(t, "#27ae60")
+    def _log_warn(self, t):    self._log(t, "#f39c12")
+    def _log_error(self, t):   self._log(t, "#e74c3c")
+
+    def _browse_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите файл с ID", "",
+            "Text files (*.txt);;All files (*.*)"
+        )
+        if path:
+            self.file_input.setText(path)
+
+    # ── start / stop ──
+    def _start_invite(self):
+        phone = self.phone_input.text().strip()
+        if not phone:
+            self._log_error("❌ Введите номер телефона!"); return
+        chat_link = self.chat_link_input.text().strip()
+        if not chat_link:
+            self._log_error("❌ Введите ссылку на чат!"); return
+        filepath = self.file_input.text().strip()
+        if not filepath:
+            self._log_error("❌ Выберите файл с ID!"); return
+
+        clean_phone = re.sub(r'\D', '', phone)
+        session_dir = self.session_input.text().strip() or f"cache_{clean_phone}"
+
+        limit = 0
+        lim = self.limit_input.text().strip()
+        if lim.isdigit():
+            limit = int(lim)
+
+        for k in self.stat_labels:
+            self.stat_labels[k].setText("0")
+        self.progress_bar.setValue(0)
+        self.prog_label.setText("ПРОГРЕСС  0 / 0")
+        self.pct_label.setText("0%")
+
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.auth_status.setText("● ПОДКЛЮЧЕНИЕ...")
+        self.auth_status.setStyleSheet("color: #f39c12; font-size: 10px; letter-spacing: 2px;")
+
+        self._log_system("━━━ ЗАПУСК ИНВАЙТИНГА ━━━")
+        self._log_system(f"Телефон:  {phone}")
+        self._log_system(f"Сессия:   {session_dir}")
+        self._log_system(f"Чат:      {chat_link}")
+        self._log_system(f"Файл:     {filepath}")
+        self._log_system(f"Лимит:    {limit if limit else 'все'}")
+
+        # Открываем QR-диалог заранее
+        self.qr_dialog = QRDialog(self)
+        self.qr_dialog.show()
+
+        self.worker = InviteWorker(phone, session_dir, chat_link, filepath, limit)
+        self.worker.log_signal.connect(self._on_log)
+        self.worker.progress_signal.connect(self._on_progress)
+        self.worker.done_signal.connect(self._on_done)
+        self.worker.auth_done.connect(self._on_auth_done)
+        self.worker.qr_image_signal.connect(self._on_qr_image)
+        self.worker.qr_text_signal.connect(self._on_qr_text)
+        self.worker.finished.connect(self._on_finished)
+        self.worker.start()
+
+    def _stop_invite(self):
+        if self.worker:
+            self.worker.stop()
+            self._log_warn("⛔ Остановка... (ждём завершения текущего шага)")
+            self.stop_btn.setEnabled(False)
+
+    # ── сигналы ──
+    def _on_log(self, text):
+        color = "#7faacc"
+        if "✅" in text:   color = "#27ae60"
+        elif "❌" in text: color = "#e74c3c"
+        elif "🔒" in text: color = "#f39c12"
+        elif "⏱" in text:  color = "#8e44ad"
+        elif "🔄" in text: color = "#2979ff"
+        elif any(c in text for c in ("📱","📄","🎯","🚀","⛔","⏳","⚠")):
+            color = "#4fc3f7"
+        self._log(text, color)
+
+    def _on_progress(self, current, total):
+        if total > 0:
+            pct = int(current / total * 100)
+            self.progress_bar.setValue(pct)
+            self.prog_label.setText(f"ПРОГРЕСС  {current} / {total}")
+            self.pct_label.setText(f"{pct}%")
+
+    def _on_qr_image(self, img_bytes: bytes):
+        if self.qr_dialog:
+            self.qr_dialog.set_qr_image(img_bytes)
+            self.qr_dialog.raise_()
+
+    def _on_qr_text(self, qr_data: str):
+        if self.qr_dialog:
+            self.qr_dialog.set_qr_text(qr_data)
+            self.qr_dialog.raise_()
+
+    def _on_auth_done(self, me_id: str):
+        self.auth_status.setText(f"● ПОДКЛЮЧЁН  [ID: {me_id}]")
+        self.auth_status.setStyleSheet("color: #27ae60; font-size: 10px; letter-spacing: 2px;")
+        if self.qr_dialog:
+            self.qr_dialog.mark_authorized(me_id)
+            # Закрываем QR-окно через 2 сек
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(2000, self.qr_dialog.close)
+
+    def _on_done(self, stats):
+        self.stat_labels["success"].setText(str(stats["success"]))
+        self.stat_labels["privacy"].setText(str(stats["privacy"]))
+        self.stat_labels["timeout"].setText(str(stats["timeout"]))
+        self.stat_labels["other"].setText(str(stats["other"]))
+        self._log_success("━━━ ИНВАЙТИНГ ЗАВЕРШЁН ━━━")
+        self._log_success(f"  ✅ Добавлено:    {stats['success']}")
+        self._log_warn(f"  🔒 Закрытые:    {stats['privacy']}")
+        self._log(f"  ⏱  Таймаут:     {stats['timeout']}", "#8e44ad")
+        self._log_error(f"  ❌ Ошибки:      {stats['other']}")
+        self._log_system(f"  📊 Обработано:  {stats['total']}  |  Конверсия: {stats['pct']}%")
+
+    def _on_finished(self):
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        if "ПОДКЛЮЧЕНИЕ" in self.auth_status.text():
+            self.auth_status.setText("● ОТКЛЮЧЁН")
+            self.auth_status.setStyleSheet("color: #c0392b; font-size: 10px; letter-spacing: 2px;")
+
+
+# ─────────────────────────────────────────────────────────
+#  ТОЧКА ВХОДА
+# ─────────────────────────────────────────────────────────
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Inviter Max")
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
